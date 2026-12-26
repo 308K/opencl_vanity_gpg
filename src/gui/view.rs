@@ -8,10 +8,10 @@ use iced::{
     border, color,
     theme::Palette,
     widget::{
-        button, checkbox, column, container, pick_list, row, rule, scrollable, space, text,
-        text_input,
+        button, checkbox, column, container, pick_list, responsive, row, rule, scrollable, space,
+        text, text_input,
     },
-    Center, Color, Element, Fill, FillPortion, Font, Theme,
+    Center, Color, Element, Fill, FillPortion, Font, Pixels, Theme,
 };
 use std::sync::atomic::Ordering;
 
@@ -75,8 +75,34 @@ fn metric(title: &str, value: impl ToString) -> Element<'_, Message> {
     .into()
 }
 
+pub(super) fn cipher_picker(
+    selected: CipherSuite,
+    window_height: f32,
+) -> Element<'static, Message> {
+    let options = CipherSuite::value_variants();
+    let size = Pixels(15.0);
+    let line = text::LineHeight::default().to_absolute(size).0;
+    let field_height = line + 20.0;
+
+    // iced opens on the roomier side. Fit every row even when the field is
+    // centered so tiny-skia never paints a partial row over the field.
+    let available = (window_height - field_height) / 2.0;
+    let row_height = (available / options.len() as f32)
+        .floor()
+        .clamp(line, field_height);
+    let padding = (row_height - line) / 2.0;
+
+    // In iced 0.14 padding is shared, but text_line_height only sizes the field.
+    pick_list(options, Some(selected), Message::Cipher)
+        .text_size(size)
+        .padding([padding, 10.0])
+        .text_line_height(Pixels(field_height - 2.0 * padding))
+        .width(Fill)
+        .into()
+}
+
 impl App {
-    fn editor(&self) -> Element<'_, Message> {
+    fn editor(&self, window_height: f32) -> Element<'_, Message> {
         let f = &self.form;
         let selected = self.devices.iter().find(|d| Some(d.id) == f.device);
         let mut fields = column![
@@ -93,19 +119,9 @@ impl App {
             ]
             .spacing(6),
             row![
-                column![
-                    label("密钥算法"),
-                    pick_list(
-                        CipherSuite::value_variants(),
-                        Some(f.cipher),
-                        Message::Cipher
-                    )
-                    .padding(10)
-                    .text_size(15)
-                    .width(Fill)
-                ]
-                .spacing(6)
-                .width(153),
+                column![label("密钥算法"), cipher_picker(f.cipher, window_height)]
+                    .spacing(6)
+                    .width(153),
                 column![
                     label("OpenCL 设备"),
                     pick_list(self.devices.as_slice(), selected, Message::Device)
@@ -386,6 +402,10 @@ impl App {
     }
 
     pub(super) fn view(&self) -> Element<'_, Message> {
+        responsive(|size| self.layout(size.height)).into()
+    }
+
+    fn layout(&self, window_height: f32) -> Element<'_, Message> {
         let idle = self.worker.is_none();
         let header = row![
             text("Vanity GPG").size(27).color(INK),
@@ -403,7 +423,7 @@ impl App {
         .align_y(Center)
         .spacing(12);
         let left = match &self.job {
-            None => self.editor(),
+            None => self.editor(window_height),
             Some(job) => self.summary(job),
         };
         let (title, action) = if let Some(worker) = &self.worker {

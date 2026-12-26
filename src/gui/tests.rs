@@ -3,6 +3,39 @@ use std::time::Instant;
 use tempfile::tempdir;
 
 #[test]
+fn last_cipher_is_visible_without_scrolling_in_a_short_window() {
+    use iced::{mouse, widget::container, Event, Font, Padding, Pixels, Point, Renderer};
+    use iced_runtime::{core::clipboard, UserInterface};
+
+    // Place the field just below the midpoint so the menu opens upwards.
+    let size = Size::new(153.0, 540.0);
+    let top = 255.0;
+    let picker = view::cipher_picker(CipherSuite::Ed25519, size.height);
+    let root = container(picker).padding(Padding::ZERO.top(top));
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+    let mut ui = UserInterface::build(root, size, Default::default(), &mut renderer);
+    let mut messages = Vec::new();
+    for y in [top + 15.0, top - 10.0] {
+        let position = Point::new(50.0, y);
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(position),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+    }
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Cipher(CipherSuite::EcdsaP521)]
+    ));
+}
+
+#[test]
 fn invalid_input_does_not_create_a_checkpoint() -> Result<()> {
     let dir = tempdir()?;
     let mut form = Form {

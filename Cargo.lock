@@ -2948,6 +2948,7 @@ dependencies = [
  "env_logger",
  "hex",
  "iced",
+ "iced_runtime",
  "indicatif",
  "indicatif-log-bridge",
  "log",
