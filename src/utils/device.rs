@@ -1,5 +1,6 @@
 use ocl::core::{DeviceInfo as OclInfo, DeviceInfoResult};
 use ocl::{Device, Platform};
+use std::sync::Mutex;
 
 pub struct DeviceInfo {
     pub name: String,
@@ -40,6 +41,11 @@ impl DeviceInfo {
 
 impl DeviceList {
     pub fn new() -> anyhow::Result<Self> {
+        // PoCL 6.0 can return an empty list while another thread initializes its devices.
+        // Serialize discovery only, keeping subsequent queries fresh and jobs independent.
+        static DISCOVERY: Mutex<()> = Mutex::new(());
+        let _guard = DISCOVERY.lock().unwrap_or_else(|err| err.into_inner());
+
         let platforms = Platform::list_from_core(ocl::core::get_platform_ids()?);
         let mut list = Vec::with_capacity(platforms.len());
         for platform in platforms {
@@ -77,4 +83,20 @@ impl std::ops::Deref for DeviceList {
     fn deref(&self) -> &Self::Target {
         &self.0
     }
+}
+
+#[test]
+#[ignore = "requires a working OpenCL device"]
+fn concurrent_discovery_finds_devices_on_every_thread() {
+    const THREADS: usize = 4;
+    let start = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                start.wait();
+                let devices = DeviceList::new().unwrap();
+                assert!(!devices.is_empty(), "OpenCL discovery returned no devices");
+            });
+        }
+    });
 }
