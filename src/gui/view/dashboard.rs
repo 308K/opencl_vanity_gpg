@@ -148,7 +148,7 @@ impl App {
             Stage::Saving => {
                 return (
                     Track::Busy(BLUE),
-                    "当前批次结束后将保存进度".into(),
+                    "已提交的批次结束后将保存进度".into(),
                     String::new(),
                 )
             }

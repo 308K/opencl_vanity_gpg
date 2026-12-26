@@ -143,9 +143,7 @@ impl FromStr for HashPattern {
             String::from("true")
         };
 
-        let min_word = (0..=4)
-            .find(|&w| !raw_parts[w].is_empty())
-            .unwrap_or(4);
+        let min_word = (0..=4).find(|&w| !raw_parts[w].is_empty()).unwrap_or(4);
         let mut stage_expr: [Option<String>; 5] = Default::default();
         let mut exact_h4 = None;
         if parts.is_empty() {
@@ -156,15 +154,13 @@ impl FromStr for HashPattern {
             for w in (min_word..=4).rev() {
                 pending.extend(raw_parts[w].iter().cloned());
                 pending_nibbles += raw_nibbles[w];
-                if w == min_word || pending_nibbles >= 3 {
-                    if !pending.is_empty() {
-                        if w == 4 && raw_parts[4].len() == 1 && exact_h4_candidate.is_some() {
-                            exact_h4 = exact_h4_candidate;
-                        }
-                        stage_expr[w] = Some(pending.join(" && "));
-                        pending.clear();
-                        pending_nibbles = 0;
+                if (w == min_word || pending_nibbles >= 3) && !pending.is_empty() {
+                    if w == 4 && raw_parts[4].len() == 1 && exact_h4_candidate.is_some() {
+                        exact_h4 = exact_h4_candidate;
                     }
+                    stage_expr[w] = Some(pending.join(" && "));
+                    pending.clear();
+                    pending_nibbles = 0;
                 }
             }
         }

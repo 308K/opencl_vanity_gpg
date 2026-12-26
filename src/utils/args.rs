@@ -53,7 +53,7 @@ pub struct Args {
     #[arg(short, long, verbatim_doc_comment)]
     pub pattern: Option<String>,
 
-    /// OpenCL kernel function for uint h[5] for matching fingerprints
+    /// OpenCL expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
     /// Ignore the pattern and no estimate is given if this has been set
     /// > Example:
     /// * (h[4] & 0xFFFF)     == 0x1234     outputs a fingerprint ends with 1234

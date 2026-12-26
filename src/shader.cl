@@ -155,6 +155,15 @@
         } \
     } while (0)
 
+// Capture the lane expression before shadowing the quad's base timestamp.
+// Custom filters see the timestamp of h, and never run on padded lanes.
+#define CHECK_CUSTOM_FILTER(CAND_TS) \
+    do { \
+        const uint lane_ts = (CAND_TS); \
+        const uint ts = lane_ts; \
+        if (ts >= ts_min && ts <= ts_max && FILTER(h)) RECORD_HIT(ts); \
+    } while (0)
+
 #if MIN_WORD == 4
 #define FINISH_STAGED_LANE_C1(L, H0_L, H1_L, H2_L, H3_L, H4_L, CAND_TS) \
     do { RECORD_HIT(CAND_TS); } while (0)
@@ -537,7 +546,7 @@ __kernel void vanity_sha1(
                     0x10325476u + d##L, \
                     0xC3D2E1F0u + e##L \
                 }; \
-                if (FILTER(h)) RECORD_HIT(CAND_TS); \
+                CHECK_CUSTOM_FILTER(CAND_TS); \
             } while (0)
         #endif
 
@@ -693,7 +702,7 @@ __kernel void vanity_sha1(
                         h3_##L + d##L, \
                         h4_##L + e##L \
                     }; \
-                    if (FILTER(h)) RECORD_HIT(CAND_TS); \
+                    CHECK_CUSTOM_FILTER(CAND_TS); \
                 } while (0)
             #endif
 

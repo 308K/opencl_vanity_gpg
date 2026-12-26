@@ -407,7 +407,9 @@ impl App {
                 );
             }
             if !compact && self.worker.is_some() {
-                body = body.push(label("约每 10 秒自动保存，暂停或关闭时会等当前批次结束。"));
+                body = body.push(label(
+                    "约每 10 秒自动保存，暂停或关闭时会等已提交的批次结束。",
+                ));
             }
         } else {
             body = body.push(label(
@@ -424,7 +426,7 @@ impl App {
     fn action(&self) -> Element<'_, Message> {
         let (title, icon, action) = if let Some(worker) = &self.worker {
             if worker.pause.load(Ordering::Relaxed) {
-                ("等待当前批次结束…", Icon::Save, None)
+                ("等待已提交的批次结束…", Icon::Save, None)
             } else {
                 ("暂停并保存", Icon::Pause, Some(Message::Pause))
             }

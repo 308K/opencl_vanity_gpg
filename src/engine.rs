@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use log::{info, warn};
-use ocl::{Buffer, Event, ProQue, Queue};
+use ocl::{Buffer, Event, Kernel, ProQue, Queue};
 use pgp::types::PublicKeyTrait;
 use std::{
     fs,
@@ -25,17 +25,106 @@ pub enum Stop {
     Timeout,
 }
 
-/// Ensures any in-flight async OpenCL reads/writes complete before host buffers are dropped.
-struct QueueGuard {
-    queue: Queue,
-    active: bool,
+#[derive(Default)]
+struct HostSlot {
+    hashdata: Vec<u32>,
+    result: Box<[u32; 2]>,
 }
 
-impl Drop for QueueGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.queue.finish();
+struct DeviceSlot {
+    queue: Queue,
+    hashdata: Buffer<u32>,
+    result: Buffer<u32>,
+    kernel: Kernel,
+}
+
+impl DeviceSlot {
+    fn new(pro_que: &ProQue, words: usize, ts_min: u32, ts_max: u32) -> ocl::Result<Self> {
+        let queue = pro_que.queue().clone();
+        let hashdata = Buffer::builder().queue(queue.clone()).len(words).build()?;
+        // Separate the found flag from the timestamp so zero is a valid result.
+        let result = Buffer::builder()
+            .queue(queue.clone())
+            .len(2)
+            .fill_val(0u32)
+            .build()?;
+        let kernel = pro_que
+            .kernel_builder("vanity_sha1")
+            .arg(&hashdata)
+            .arg(&result)
+            .arg(ts_min)
+            .arg(ts_max)
+            .build()?;
+        Ok(Self {
+            queue,
+            hashdata,
+            result,
+            kernel,
+        })
+    }
+}
+
+/// Own the transfer buffers from before the first enqueue, including partial submissions.
+/// Candidates (and their secret key material) are deliberately kept outside this guard.
+struct QueueGuard<T, F: FnOnce() -> ocl::Result<()>> {
+    buffers: Vec<T>,
+    finish: Option<F>,
+}
+
+impl<T, F: FnOnce() -> ocl::Result<()>> QueueGuard<T, F> {
+    fn new(buffers: Vec<T>, finish: F) -> Self {
+        Self {
+            buffers,
+            finish: Some(finish),
         }
+    }
+
+    fn all_reads_completed(mut self) {
+        self.finish = None;
+    }
+}
+
+impl<T, F: FnOnce() -> ocl::Result<()>> Drop for QueueGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            if let Err(err) = finish() {
+                // The driver may still have the host pointers. Never free them in this case.
+                std::mem::forget(std::mem::take(&mut self.buffers));
+                log::error!("OpenCL queue finish failed, retaining transfer buffers: {err}");
+            }
+        }
+    }
+}
+
+impl<F: FnOnce() -> ocl::Result<()>> QueueGuard<HostSlot, F> {
+    fn enqueue(
+        &mut self,
+        devices: &[DeviceSlot],
+        slot: usize,
+        data: Vec<u32>,
+    ) -> ocl::Result<Event> {
+        let device = &devices[slot];
+        let host = &mut self.buffers[slot];
+        host.hashdata = data;
+        if host.result[0] != 0 {
+            device.result.cmd().fill(0u32, None).enq()?;
+        }
+        let mut ev = Event::empty();
+        // SAFETY: the in-order queue makes the read event cover the preceding write
+        // and kernel. The caller waits for it before reusing a slot. The guard owns
+        // both heap allocations even if any of these commands or flush fails.
+        unsafe {
+            device.hashdata.write(&host.hashdata).block(false).enq()?;
+            device.kernel.enq()?;
+            device
+                .result
+                .read(&mut host.result[..])
+                .block(false)
+                .enew(&mut ev)
+                .enq()?;
+        }
+        device.queue.flush()?;
+        Ok(ev)
     }
 }
 
@@ -70,8 +159,8 @@ fn build_kernel_defines(
                 defs.push("#define USE_EXACT_H4_FAST (0)".into());
                 defs.push("#define EXACT_H4_TARGET (0u)".into());
             }
-            for w in 0..=4 {
-                match &s.stage_expr[w] {
+            for (w, stage) in s.stage_expr.iter().enumerate() {
+                match stage {
                     Some(expr) => {
                         defs.push(format!("#define HAS_STAGE_{w} (1)"));
                         defs.push(format!("#define STAGE_{w}(h) ({expr})"));
@@ -97,7 +186,17 @@ fn build_kernel_defines(
     defs.join("\n")
 }
 
-pub fn run(job: &mut Job, pause: &AtomicBool, mut report: impl FnMut(&Progress)) -> Result<Stop> {
+pub fn run(job: &mut Job, pause: &AtomicBool, report: impl FnMut(&Progress)) -> Result<Stop> {
+    run_with(job, pause, report, rand::thread_rng(), Instant::now)
+}
+
+fn run_with(
+    job: &mut Job,
+    pause: &AtomicBool,
+    mut report: impl FnMut(&Progress),
+    mut rng: impl rand::Rng + rand::CryptoRng,
+    now: impl Fn() -> Instant,
+) -> Result<Stop> {
     ensure!(!job.completed(), "该任务已完成");
     let args = &job.args;
     let devices = DeviceList::new()?;
@@ -174,7 +273,6 @@ pub fn run(job: &mut Job, pause: &AtomicBool, mut report: impl FnMut(&Progress))
         (timestamp - span, timestamp)
     };
 
-    let mut rng = rand::thread_rng();
     let mut make_candidate = || {
         let key =
             VanityCandidate::new(args.cipher_suite, args.user_id.clone(), timestamp, &mut rng);
@@ -198,116 +296,57 @@ pub fn run(job: &mut Job, pause: &AtomicBool, mut report: impl FnMut(&Progress))
         .dims(dimension)
         .build()?;
 
-    let queue = pro_que.queue().clone();
-    let mut buffer_results = Vec::with_capacity(SLOTS);
-    let mut buffer_hashdatas = Vec::with_capacity(SLOTS);
-    let mut kernels = Vec::with_capacity(SLOTS);
-    for _ in 0..SLOTS {
-        // result[0] = found flag (0/1), result[1] = matching timestamp (allows ts == 0)
-        let buf_res = Buffer::<u32>::builder()
-            .queue(queue.clone())
-            .len(2)
-            .fill_val(0u32)
-            .build()?;
-        let buf_data = Buffer::<u32>::builder()
-            .queue(queue.clone())
-            .len(first_hashdata.len())
-            .build()?;
-        let kernel = pro_que
-            .kernel_builder("vanity_sha1")
-            .arg(&buf_data)
-            .arg(&buf_res)
-            .arg(ts_min)
-            .arg(ts_max)
-            .build()?;
-        buffer_results.push(buf_res);
-        buffer_hashdatas.push(buf_data);
-        kernels.push(kernel);
-    }
+    let slots = (0..SLOTS)
+        .map(|_| DeviceSlot::new(&pro_que, first_hashdata.len(), ts_min, ts_max))
+        .collect::<ocl::Result<Vec<_>>>()?;
 
     let previous = job.progress.elapsed;
-    let start = Instant::now();
+    let start = now();
     let mut last_save = start;
 
+    let requested_stop = || {
+        if pause.load(Ordering::Relaxed) {
+            Some(Stop::Paused)
+        } else if args
+            .timeout
+            .is_some_and(|s| now().duration_since(start).as_secs_f64() >= s)
+        {
+            Some(Stop::Timeout)
+        } else {
+            None
+        }
+    };
     if pause.load(Ordering::Relaxed) {
         job.save()?;
         return Ok(Stop::Paused);
     }
 
-    // Double-buffered async host storage (heap-allocated so addresses stay stable across moves).
-    let mut host_hashdatas: [Vec<u32>; SLOTS] = [first_hashdata, Vec::new()];
-    let mut host_results: [Box<[u32; 2]>; SLOTS] = [Box::new([0u32; 2]), Box::new([0u32; 2])];
-    let mut candidates: [Option<VanityCandidate>; SLOTS] = [Some(first_candidate), None];
-    let mut events: [Option<Event>; SLOTS] = [None, None];
-    let mut needs_reset = [false; SLOTS];
-
-    let mut guard = QueueGuard {
-        queue: queue.clone(),
-        active: false,
-    };
-
-    // Enqueue slot 0
-    {
-        let mut ev = Event::empty();
-        unsafe {
-            buffer_hashdatas[0]
-                .write(&host_hashdatas[0])
-                .block(false)
-                .enq()?;
-            kernels[0].enq()?;
-            buffer_results[0]
-                .read(&mut host_results[0][..])
-                .block(false)
-                .enew(&mut ev)
-                .enq()?;
-        }
-        queue.flush()?;
-        events[0] = Some(ev);
-        guard.active = true;
-    }
+    let mut guard = QueueGuard::new((0..SLOTS).map(|_| HostSlot::default()).collect(), || {
+        pro_que.queue().finish()
+    });
 
     let mut cur = 0usize;
+    let mut current = (first_candidate, guard.enqueue(&slots, cur, first_hashdata)?);
     loop {
         let next_slot = 1 - cur;
-
-        // Prepare and enqueue the next batch before blocking on the current batch,
-        // keeping the GPU fed with zero inter-batch host/sync bubble.
-        if events[next_slot].is_none() && !pause.load(Ordering::Relaxed) {
-            let (next_cand, next_data) = make_candidate();
-            candidates[next_slot] = Some(next_cand);
-            host_hashdatas[next_slot] = next_data;
-
-            let mut ev = Event::empty();
-            if needs_reset[next_slot] {
-                buffer_results[next_slot].cmd().fill(0u32, None).enq()?;
-                needs_reset[next_slot] = false;
+        // Stop submitting on pause/timeout, but process every batch already queued.
+        let mut next = None;
+        let mut stop = requested_stop();
+        if stop.is_none() {
+            let (candidate, data) = make_candidate();
+            // Key generation can take long enough to cross the deadline.
+            stop = requested_stop();
+            if stop.is_none() {
+                let event = guard.enqueue(&slots, next_slot, data)?;
+                next = Some((candidate, event));
             }
-            unsafe {
-                buffer_hashdatas[next_slot]
-                    .write(&host_hashdatas[next_slot])
-                    .block(false)
-                    .enq()?;
-                kernels[next_slot].enq()?;
-                buffer_results[next_slot]
-                    .read(&mut host_results[next_slot][..])
-                    .block(false)
-                    .enew(&mut ev)
-                    .enq()?;
-            }
-            queue.flush()?;
-            events[next_slot] = Some(ev);
         }
 
-        if let Some(ev) = events[cur].take() {
-            ev.wait_for()?;
-        }
-
-        let found_flag = host_results[cur][0];
-        let found_ts = host_results[cur][1];
-        let candidate = candidates[cur].take().unwrap();
+        let (candidate, event) = current;
+        event.wait_for()?;
+        let [found_flag, found_ts] = *guard.buffers[cur].result;
         let mut hit = None;
         if found_flag != 0 {
-            needs_reset[cur] = true;
             let key = candidate.finalize(found_ts, rand::thread_rng());
             if pattern.as_ref().is_none_or(|p| key.check_pattern(p)) {
                 key.log_state(args.no_secret_key_logging);
@@ -324,7 +363,15 @@ pub fn run(job: &mut Job, pause: &AtomicBool, mut report: impl FnMut(&Progress))
             }
         }
 
-        let elapsed = start.elapsed();
+        let mut drain_result = Ok(());
+        if args.oneshot && hit.is_some() {
+            // Only a successful oneshot may discard a speculative result.
+            if let Some((_, event)) = next.take() {
+                drain_result = event.wait_for();
+            }
+            stop = Some(Stop::Completed);
+        }
+        let elapsed = now().duration_since(start);
         let progress = &mut job.progress;
         progress.batches = progress.batches.saturating_add(1);
         progress.hashes = progress.hashes.saturating_add(batch_size);
@@ -341,101 +388,22 @@ pub fn run(job: &mut Job, pause: &AtomicBool, mut report: impl FnMut(&Progress))
         }
         report(progress);
 
-        let stop = if job.completed() {
-            Some(Stop::Completed)
-        } else if pause.load(Ordering::Relaxed) {
-            Some(Stop::Paused)
-        } else if args.timeout.is_some_and(|s| elapsed.as_secs_f64() >= s) {
-            Some(Stop::Timeout)
-        } else {
-            None
-        };
-
-        if stop.is_some() || hit.is_some() || last_save.elapsed() >= SAVE_INTERVAL {
-            job.save()?;
-            last_save = Instant::now();
-        }
         if let Some(stop) = stop {
-            // Drain any speculative in-flight slot cleanly before dropping host buffers.
-            if let Some(ev) = events[next_slot].take() {
-                ev.wait_for()?;
-            }
-            guard.active = false;
+            // A later device error must not undo the checkpoint for an already saved key.
+            job.save()?;
+            drain_result?;
+            guard.all_reads_completed();
             return Ok(stop);
+        }
+        if hit.is_some() || now().duration_since(last_save) >= SAVE_INTERVAL {
+            job.save()?;
+            last_save = now();
         }
 
         cur = next_slot;
+        current = next.expect("a running job always has a queued batch");
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::Args;
-    use std::sync::atomic::AtomicBool;
-
-    fn make_args(
-        suite: CipherSuite,
-        pattern: Option<&str>,
-        filter: Option<&str>,
-        future: bool,
-        max_time_range: Option<u32>,
-    ) -> Args {
-        Args {
-            cipher_suite: suite,
-            user_id: "Test <test@example.com>".into(),
-            pattern: pattern.map(str::to_string),
-            filter: filter.map(str::to_string),
-            output: None,
-            device: Some(0),
-            thread: Some(65536),
-            iteration: 64,
-            timeout: Some(15.0),
-            oneshot: true,
-            no_progress: true,
-            no_secret_key_logging: true,
-            future_timestamp: future,
-            start_timestamp: Some(1_790_000_003), // intentionally non-4-aligned
-            max_time_range,
-        }
-    }
-
-    #[test]
-    #[ignore = "requires a working OpenCL device"]
-    fn kernel_finds_valid_keys_across_modes_and_ciphers() {
-        let cases = [
-            // CHUNK=1 exact_h4 / partial_h4 / min_word=0,1,2,3,4 / wildcard / custom filter / future
-            (CipherSuite::Ed25519, Some("DEAD"), None, false, None),
-            (CipherSuite::Ed25519, Some("BEEF"), None, true, Some(500_000)),
-            (CipherSuite::Ed25519, Some("AB****CD"), None, false, None),
-            (CipherSuite::Ed25519, Some("AB********"), None, false, None), // MIN_WORD=3, HAS_STAGE_4=0
-            (CipherSuite::Ed25519, Some("AB****************"), None, false, None), // MIN_WORD=2, HAS_STAGE_4=0
-            (CipherSuite::Ed25519, Some("AB************************"), None, false, None), // MIN_WORD=1, HAS_STAGE_4=0
-            (CipherSuite::Ed25519, Some("AB********************************"), None, false, None), // MIN_WORD=0, HAS_STAGE_4=0
-            (CipherSuite::Ed25519, Some("A0***********************************F"), None, false, None), // deferred stage 4 -> stage 0
-            (CipherSuite::Ed25519, Some("11XXYY"), None, false, None), // wildcard
-            (CipherSuite::Ed25519, None, Some("(h[0] & 0xFFFFu) == 0x1234u"), false, None), // custom filter
-            // CHUNK=2 (subkey & primary)
-            (CipherSuite::Cv25519, Some("CAFE"), None, false, None),
-            (CipherSuite::EcdsaP256, Some("1234"), None, true, Some(500_000)),
-            (CipherSuite::EcdsaP256, Some("AB************************"), None, false, None), // MIN_WORD=1 on CHUNK=2
-            (CipherSuite::EcdhP256, Some("5678"), None, false, None),
-            // CHUNK=3 (primary & subkey)
-            (CipherSuite::EcdsaP521, Some("9ABC"), None, false, None),
-            (CipherSuite::EcdhP521, Some("DEF0"), None, false, None),
-        ];
-
-        let pause = AtomicBool::new(false);
-        for (suite, pat, filt, future, range) in cases {
-            let mut job = Job::new(make_args(suite, pat, filt, future, range)).unwrap();
-            let stop = run(&mut job, &pause, |_| {}).unwrap();
-            assert_eq!(
-                stop,
-                Stop::Completed,
-                "failed to find match for suite={suite}, pat={pat:?}, filt={filt:?}, future={future}"
-            );
-            assert_eq!(job.progress.found, 1);
-            assert!(job.progress.last_fingerprint.is_some());
-        }
-    }
-}
+mod tests;

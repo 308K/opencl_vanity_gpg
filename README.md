@@ -33,17 +33,17 @@ GitHub Actions 有自动编译好的二进制文件。
 
 1. 填写指纹模式和用户 ID，选择密钥算法、OpenCL 设备和输出目录。默认目录为用户主目录下的 `VanityGPG`。
 2. 点击「开始生成」。默认命中一把密钥后停止。取消勾选「生成一把密钥后停止」可持续生成。高级设置可调整线程数、迭代次数、时间范围和本次运行时限。
-3. 点击「暂停并保存」，或直接关闭窗口。程序会等当前批次结束再保存。稍后点击「打开任务」，选择输出目录里的 `vanity-*.json`，核对设置后点击「继续任务」。也可以在暂停时更换设备。
+3. 点击「暂停并保存」，或直接关闭窗口。程序会停止提交新批次，处理完已提交的批次后保存进度。稍后点击「打开任务」，选择输出目录里的 `vanity-*.json`，核对设置后点击「继续任务」。也可以在暂停时更换设备。
 
 右侧「任务进度」按已完成的批次更新累计运行时间、已生成密钥数、批次数、估算计算量和平均速度。每个批次使用独立随机生成的候选密钥，无法预测何时命中。
 
 - 未设时限时，移动的蓝色进度条表示任务正在运行。
-- 设置时限后，进度条和百分比表示**本次运行已用的时限**。达到时限会保存并暂停，继续任务时重新计时，累计数据保留。
+- 设置时限后，进度条和百分比表示**本次运行已用的时限**。达到时限时，程序会处理完已提交的批次再保存并暂停，因此实际耗时可能略长。继续任务时重新计时，累计数据保留。
 - 单次生成任务命中后，进度条变为绿色，左侧显示可复制的主密钥指纹。
 
 ## 保存和恢复命令行任务
 
-使用 `--checkpoint` 指定新任务文件，同时用 `-o` 指定密钥输出目录。同名文件已存在时，程序会报错并保留原文件。按 Ctrl+C 可在当前批次结束后保存退出。
+使用 `--checkpoint` 指定新任务文件，同时用 `-o` 指定密钥输出目录。同名文件已存在时，程序会报错并保留原文件。按 Ctrl+C 后，程序会处理完已提交的批次再保存退出。
 
 ```console
 $ opencl_vanity_gpg -p XXXYYYZZZWWW -o keys --oneshot --no-secret-key-logging --checkpoint vanity-work.json
@@ -88,7 +88,7 @@ Options:
           * 11XXXX** may output a fingerprint ends with 11222234 or 11AAAABF
           * 11XXYYZZ may output a fingerprint ends with 11223344 or 11AABBCC
   -f, --filter <FILTER>
-          OpenCL kernel function for uint h[5] for matching fingerprints
+          OpenCL expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
           Ignore the pattern and no estimate is given if this has been set
           > Example:
           * (h[4] & 0xFFFF)     == 0x1234     outputs a fingerprint ends with 1234
