@@ -27,11 +27,46 @@ GitHub Actions 有自动编译好的二进制文件。
 
 # 使用方法
 
+## 桌面界面
+
+直接启动程序或运行 `opencl_vanity_gpg --gui` 即可打开 iced 界面。开发时可以运行 `cargo run --release`。编译需要 OpenCL 开发库，运行需要可用的 OpenCL 驱动。
+
+1. 填写指纹模式和用户 ID，选择密钥算法、OpenCL 设备和输出目录。默认目录为用户主目录下的 `VanityGPG`。
+2. 点击「开始生成」。默认命中一把密钥后停止。取消勾选「生成一把密钥后停止」可持续生成。高级设置可调整线程数、迭代次数、时间范围和本次运行时限。
+3. 点击「暂停并保存」，或直接关闭窗口。程序会等当前批次结束再保存。稍后点击「打开任务…」，选择输出目录里的 `vanity-*.json`，核对设置后点击「继续任务」。也可以在暂停时更换设备。
+
+界面显示的计算量和平均速度是估计值。每个批次使用独立随机生成的候选密钥，命中时部分计算会提前结束，无法用固定的完成百分比预测何时命中。
+
+## 保存和恢复命令行任务
+
+使用 `--checkpoint` 指定新任务文件，同时用 `-o` 指定密钥输出目录。同名文件已存在时，程序会报错并保留原文件。按 Ctrl+C 可在当前批次结束后保存退出。
+
+```console
+$ opencl_vanity_gpg -p XXXYYYZZZWWW -o keys --oneshot --no-secret-key-logging --checkpoint vanity-work.json
+$ opencl_vanity_gpg --resume vanity-work.json
+```
+
+`--resume` 单独使用，沿用存档中的参数。图形界面和命令行可以互相恢复普通指纹模式任务。含有 `--filter` 的任务包含可执行的 OpenCL 代码，只能用命令行恢复。请只打开自己信任的存档，避免同时运行同一个任务文件。
+
+程序在任务开始时创建存档，此后每隔约 10 秒在批次结束时更新，命中、暂停或超时也会保存。存档记录参数、首次启动时确定的起始时间戳、累计批次、估算计算量、运行时间、生成数量和最近一把主密钥的指纹。恢复后从下一批新候选密钥继续，`--timeout` 每次启动重新计时。已完成的单次任务可以查看，不能重复启动。
+
+> [!IMPORTANT]
+>
+> JSON 存档不含私钥或随机种子，但包含用户 ID 和输出路径。生成的私钥以未加密的 `<主密钥指纹>-sec.asc` 文件另存，请妥善保管。图形界面不会打印私钥。使用命令行时可加上 `--no-secret-key-logging` 关闭私钥日志。
+
+## 命令行参数
+
 ```console
 $ opencl_vanity_gpg -h
 Usage: opencl_vanity_gpg [OPTIONS]
 
 Options:
+      --gui
+          Open the desktop interface
+      --checkpoint <CHECKPOINT>
+          Save a new job to this JSON file. Press Ctrl+C to pause
+      --resume <RESUME>
+          Continue a trusted job file with its saved settings
   -c, --cipher-suite <CIPHER_SUITE>
           Cipher suite of the vanity key
           ed25519, ecdsa-****, rsa**** => Primary key
@@ -84,7 +119,7 @@ Options:
       --max-time-range <MAX_TIME_RANGE>
           Maximum time range to search in seconds
           future_timestamp=true: search from start_timestamp to (start_timestamp + max_time_range)
-          future_timestamp=false: search from (start_timestamp - max_time_range) to start_timestamp [default: 86400000]
+          future_timestamp=false: search from (start_timestamp - max_time_range) to start_timestamp
   -h, --help
           Print help
   -V, --version

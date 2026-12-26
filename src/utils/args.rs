@@ -1,14 +1,35 @@
 use clap::{Parser, ValueEnum};
-use std::sync::LazyLock;
-
-pub static ARGS: LazyLock<Args> = LazyLock::new(if cfg!(debug_assertions) {
-    Args::default
-} else {
-    Args::parse
-});
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
+#[command(
+    version,
+    about = "Generate vanity OpenPGP keys. Run without arguments for the GUI."
+)]
+pub struct Cli {
+    /// Open the desktop interface
+    #[arg(long, exclusive = true)]
+    pub gui: bool,
+
+    /// Save a new job to this JSON file. Press Ctrl+C to pause
+    #[arg(long, requires = "output")]
+    pub checkpoint: Option<PathBuf>,
+
+    /// Continue a trusted job file with its saved settings
+    #[arg(long, exclusive = true)]
+    pub resume: Option<PathBuf>,
+
+    /// Show available OpenCL devices then exit
+    #[arg(long)]
+    pub list_device: bool,
+
+    #[command(flatten)]
+    pub args: Args,
+}
+
+#[derive(clap::Args, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Args {
     /// Cipher suite of the vanity key
     /// ed25519, ecdsa-****, rsa**** => Primary key
@@ -42,7 +63,7 @@ pub struct Args {
 
     /// The dir where the vanity keys are saved
     #[arg(short, long)]
-    pub output: Option<String>,
+    pub output: Option<PathBuf>,
 
     /// Device ID to use
     #[arg(short, long)]
@@ -72,10 +93,6 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub no_secret_key_logging: bool,
 
-    /// Show available OpenCL devices then exit
-    #[arg(long, default_value_t = false)]
-    pub list_device: bool,
-
     /// Generate keys with future timestamps instead of past timestamps
     /// When true: search from start_timestamp forward in time (start_timestamp + 0 to max_time_range)
     /// When false: search from start_timestamp backward in time (start_timestamp - max_time_range to start_timestamp - 0)
@@ -96,38 +113,19 @@ pub struct Args {
     pub max_time_range: Option<u32>,
 }
 
-impl Default for Args {
-    fn default() -> Self {
-        Self {
-            cipher_suite: CipherSuite::Ed25519,
-            user_id: String::from("Dummy <dummy@example.com>"),
-            pattern: Some(String::from("XXXYYYZZZWWW")),
-            filter: None,
-            output: None,
-            device: None,
-            thread: None,
-            iteration: 512,
-            timeout: None,
-            oneshot: true,
-            no_progress: true,
-            no_secret_key_logging: false,
-            list_device: false,
-            future_timestamp: false,
-            start_timestamp: None,
-            max_time_range: None,
-        }
-    }
-}
-
 /// Cipher Suites
-#[derive(ValueEnum, Default, Clone, Copy, Debug)]
+#[derive(ValueEnum, Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[clap(rename_all = "kebab_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum CipherSuite {
     #[default]
     Ed25519,
     Cv25519,
+    #[serde(rename = "rsa2048")]
     RSA2048,
+    #[serde(rename = "rsa3072")]
     RSA3072,
+    #[serde(rename = "rsa4096")]
     RSA4096,
     EcdhP256,
     EcdhP384,
@@ -135,4 +133,10 @@ pub enum CipherSuite {
     EcdsaP256,
     EcdsaP384,
     EcdsaP521,
+}
+
+impl fmt::Display for CipherSuite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.to_possible_value().unwrap().get_name())
+    }
 }

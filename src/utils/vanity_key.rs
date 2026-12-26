@@ -19,8 +19,6 @@ use pgp::{
 use rand::{CryptoRng, Rng};
 use smallvec::{smallvec, SmallVec};
 
-use crate::ARGS;
-
 use super::{CipherSuite, HashPattern};
 
 fn preferred_sym_algs() -> SmallVec<[SymmetricKeyAlgorithm; 8]> {
@@ -128,11 +126,7 @@ impl PrimaryCandidate {
     }
 
     fn hashdata(&self) -> Vec<u8> {
-        build_v4_hashdata(
-            self.created_at,
-            self.key_type.to_alg(),
-            &self.public_params,
-        )
+        build_v4_hashdata(self.created_at, self.key_type.to_alg(), &self.public_params)
     }
 
     fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
@@ -453,8 +447,8 @@ impl VanitySecretKey {
         false
     }
 
-    pub fn log_state(&self) {
-        if ARGS.no_secret_key_logging {
+    pub fn log_state(&self, no_secret_key_logging: bool) {
+        if no_secret_key_logging {
             info!("Get a vanity key!");
         } else {
             info!(

@@ -24,7 +24,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      - name: Prepare OpenCL SDK
+      - name: Prepare build and test dependencies
         shell: bash
         id: prepare
         env:
@@ -37,9 +37,18 @@ jobs:
             cp "OpenCL-SDK-${VERSION}-Win-x64/lib/OpenCL.lib" OpenCL.lib
           fi
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            sudo apt install opencl-headers ocl-icd-opencl-dev
+            # PoCL provides an OpenCL CPU device for the pause/resume test.
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              opencl-headers ocl-icd-opencl-dev pocl-opencl-icd \
+              pkg-config libx11-xcb-dev libwayland-dev libxkbcommon-dev
           fi
-          echo "rust_arch=$(rustc -vV | grep 'host: ' | cut -d ' ' -f 2)" >> $GITHUB_OUTPUT
+          echo "rust_arch=$(rustc -vV | grep 'host: ' | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+      - name: Test including OpenCL pause and resume
+        if: runner.os == 'Linux'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --locked -- --include-ignored
       - name: Build
         id: build
         shell: bash
@@ -49,14 +58,15 @@ jobs:
           else
             export RUSTFLAGS="--remap-path-prefix $HOME=~"
           fi
-          cargo build --release
+          cargo build --release --locked
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            echo "executable=target/release/opencl_vanity_gpg.exe" >> $GITHUB_OUTPUT
+            echo "executable=target/release/opencl_vanity_gpg.exe" >> "$GITHUB_OUTPUT"
           else
-            echo "executable=target/release/opencl_vanity_gpg" >> $GITHUB_OUTPUT
+            echo "executable=target/release/opencl_vanity_gpg" >> "$GITHUB_OUTPUT"
           fi
       - name: Upload result
         uses: actions/upload-artifact@v7
         with:
           name: opencl_vanity_gpg-${{ steps.prepare.outputs.rust_arch }}
           path: ${{ steps.build.outputs.executable }}
+          if-no-files-found: error

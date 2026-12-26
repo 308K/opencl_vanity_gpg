@@ -9,6 +9,7 @@ pub struct DeviceInfo {
     pub max_work_item_dimensions: u32,
 
     // hold the actual device
+    pub platform: Platform,
     pub device: Device,
 }
 
@@ -17,6 +18,7 @@ pub struct DeviceList(pub Vec<DeviceInfo>);
 impl DeviceInfo {
     pub fn new(device: Device, platform: Platform) -> anyhow::Result<Self> {
         Ok(Self {
+            platform,
             name: device.name()?,
             platform_name: platform.name()?,
             max_work_group_size: match device.info(OclInfo::MaxWorkGroupSize)? {
@@ -38,7 +40,7 @@ impl DeviceInfo {
 
 impl DeviceList {
     pub fn new() -> anyhow::Result<Self> {
-        let platforms = Platform::list();
+        let platforms = Platform::list_from_core(ocl::core::get_platform_ids()?);
         let mut list = Vec::with_capacity(platforms.len());
         for platform in platforms {
             if let Ok(devices) = Device::list_all(platform) {
