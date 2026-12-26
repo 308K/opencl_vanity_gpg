@@ -1,4 +1,6 @@
 mod form;
+mod graphics;
+mod style;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -10,14 +12,17 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use form::{Field, Form};
-use iced::{time, window, Size, Subscription, Task};
+use iced::{
+    time,
+    widget::{operation, scrollable::RelativeOffset},
+    window, Size, Subscription, Task,
+};
 use std::{
     fmt,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -33,7 +38,7 @@ pub fn run() -> iced::Result {
             exit_on_close_request: false,
             ..Default::default()
         })
-        .theme(view::theme)
+        .theme(style::theme())
         .subscription(App::subscription)
         .run()
 }
@@ -50,9 +55,33 @@ impl fmt::Display for Device {
     }
 }
 
+// A slow window needs the latest report, not a backlog of every batch.
+// Final progress is always returned separately by the worker's join handle.
+#[derive(Default)]
+struct LatestProgress(Mutex<Option<Progress>>);
+
+impl LatestProgress {
+    fn publish(&self, progress: &Progress) {
+        let Ok(mut pending) = self.0.try_lock() else {
+            return;
+        };
+        // Reuse the pending fingerprint allocation between UI refreshes.
+        let mut last_fingerprint = pending.take().and_then(|p| p.last_fingerprint);
+        last_fingerprint.clone_from(&progress.last_fingerprint);
+        *pending = Some(Progress {
+            last_fingerprint,
+            ..*progress
+        });
+    }
+
+    fn take(&self) -> Option<Progress> {
+        self.0.try_lock().ok()?.take()
+    }
+}
+
 struct Worker {
     pause: Arc<AtomicBool>,
-    progress: Receiver<Progress>,
+    progress: Arc<LatestProgress>,
     handle: JoinHandle<(Progress, Result<Stop>)>,
 }
 
@@ -60,14 +89,12 @@ impl Worker {
     fn start(mut job: Job) -> Result<Self> {
         let pause = Arc::new(AtomicBool::new(false));
         let flag = pause.clone();
-        // A slow or minimized window must never stall the worker or build up a queue.
-        let (tx, progress) = mpsc::sync_channel(1);
+        let progress = Arc::new(LatestProgress::default());
+        let reports = progress.clone();
         let handle = thread::Builder::new()
             .name("vanity-job".into())
             .spawn(move || {
-                let result = engine::run(&mut job, &flag, |p| {
-                    let _ = tx.try_send(p.clone());
-                });
+                let result = engine::run(&mut job, &flag, |p| reports.publish(p));
                 (job.progress, result)
             })?;
         Ok(Self {
@@ -106,6 +133,8 @@ struct App {
     device_error: Option<String>,
     advanced: bool,
     job: Option<Job>,
+    // A timeout applies to one run, while checkpoints store cumulative time.
+    run_base: Option<Duration>,
     worker: Option<Worker>,
     closing: bool,
     error: Option<String>,
@@ -153,6 +182,7 @@ impl App {
         );
         job.args.no_secret_key_logging = true;
         self.job = Some(job);
+        self.run_base = None;
         self.stop = None;
         Ok(())
     }
@@ -164,6 +194,7 @@ impl App {
         let job = self.job.as_ref().unwrap();
         ensure!(!job.completed(), "任务已经完成");
         self.worker = Some(Worker::start(job.clone())?);
+        self.run_base = Some(job.progress.elapsed);
         self.stop = None;
         Ok(())
     }
@@ -172,7 +203,7 @@ impl App {
         let (Some(worker), Some(job)) = (&self.worker, &mut self.job) else {
             return Ok(());
         };
-        if let Ok(progress) = worker.progress.try_recv() {
+        if let Some(progress) = worker.progress.take() {
             job.progress = progress;
         }
         if worker.handle.is_finished() {
@@ -188,6 +219,7 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let editing = self.job.is_none();
         match message {
             Message::Close | Message::Pause => {
                 if let Some(worker) = &self.worker {
@@ -221,6 +253,7 @@ impl App {
             Message::Start => self.error = self.start().err().map(|e| format!("{e:#}")),
             Message::New => {
                 self.job = None;
+                self.run_base = None;
                 self.stop = None;
                 self.error = None;
             }
@@ -273,7 +306,16 @@ impl App {
             }
             Message::Future(future) => self.form.future = future,
             Message::Oneshot(oneshot) => self.form.oneshot = oneshot,
-            Message::Advanced => self.advanced = !self.advanced,
+            Message::Advanced => {
+                self.advanced = !self.advanced;
+                if self.advanced {
+                    return operation::snap_to_end("settings");
+                }
+                return operation::snap_to("settings", RelativeOffset::START);
+            }
+        }
+        if editing != self.job.is_none() {
+            return operation::snap_to("settings", RelativeOffset::START);
         }
         Task::none()
     }
