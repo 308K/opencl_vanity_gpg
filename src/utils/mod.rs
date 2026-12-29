@@ -6,7 +6,7 @@ mod vanity_key;
 use std::{fmt::Write, mem};
 
 pub use args::*;
-pub use device::DeviceList;
+pub use device::{DeviceBackend, DeviceInfo, DeviceList};
 use indicatif::*;
 use indicatif_log_bridge::LogWrapper;
 pub use pattern::HashPattern;

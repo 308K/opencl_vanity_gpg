@@ -107,3 +107,15 @@ fn cli_rejects_ambiguous_resume_and_missing_output() {
     assert!(Cli::try_parse_from(["gpg", "--checkpoint", "a.json", "-p", "ABC"]).is_err());
     assert!(Cli::try_parse_from(["gpg", "--gui", "--resume", "a.json"]).is_err());
 }
+
+#[test]
+fn legacy_checkpoint_without_backend_defaults_to_auto() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("legacy.json");
+    let mut json = serde_json::to_value(example()?)?;
+    json["args"].as_object_mut().unwrap().remove("backend");
+    fs::write(&path, serde_json::to_vec_pretty(&json)?)?;
+    let loaded = Job::load(path)?;
+    assert_eq!(loaded.args.backend, crate::utils::Backend::Auto);
+    Ok(())
+}

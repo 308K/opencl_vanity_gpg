@@ -1,7 +1,9 @@
 use crate::{
+    cuda::CudaRunner,
     job::{Job, Progress},
     utils::{
-        format_number, manually_prepare_sha1, CipherSuite, DeviceList, HashPattern, VanityCandidate,
+        format_number, manually_prepare_sha1, Backend, CipherSuite, DeviceBackend, DeviceInfo,
+        DeviceList, HashPattern, VanityCandidate,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -79,7 +81,7 @@ impl<T, F: FnOnce() -> ocl::Result<()>> QueueGuard<T, F> {
         }
     }
 
-    fn all_reads_completed(mut self) {
+    fn all_reads_completed(&mut self) {
         self.finish = None;
     }
 }
@@ -125,6 +127,134 @@ impl<F: FnOnce() -> ocl::Result<()>> QueueGuard<HostSlot, F> {
         }
         device.queue.flush()?;
         Ok(ev)
+    }
+}
+
+struct OpenClRunner {
+    // Field drop order guarantees `guard` drains the queue before `slots`/`_pro_que` drop.
+    guard: QueueGuard<HostSlot, Box<dyn FnOnce() -> ocl::Result<()>>>,
+    slots: Vec<DeviceSlot>,
+    _pro_que: ProQue,
+}
+
+enum PendingEvent {
+    OpenCl(Event),
+    Cuda(usize),
+}
+
+enum GpuRunner {
+    OpenCl(OpenClRunner),
+    Cuda(CudaRunner),
+}
+
+impl GpuRunner {
+    fn new(
+        device: &DeviceInfo,
+        defines: &str,
+        words: usize,
+        chunks: usize,
+        dimension: usize,
+        ts_min: u32,
+        ts_max: u32,
+    ) -> Result<Self> {
+        match &device.backend {
+            DeviceBackend::OpenCl {
+                platform,
+                device: ocl_dev,
+                ..
+            } => {
+                let pro_que = ProQue::builder()
+                    .src(include_str!("shader.cl").replace("#define __INJECTS__", defines))
+                    .platform(*platform)
+                    .device(*ocl_dev)
+                    .dims(dimension)
+                    .build()?;
+                let slots = (0..SLOTS)
+                    .map(|_| DeviceSlot::new(&pro_que, words, ts_min, ts_max))
+                    .collect::<ocl::Result<Vec<_>>>()?;
+                let finish_queue = pro_que.queue().clone();
+                let guard = QueueGuard::new(
+                    (0..SLOTS).map(|_| HostSlot::default()).collect(),
+                    Box::new(move || finish_queue.finish())
+                        as Box<dyn FnOnce() -> ocl::Result<()>>,
+                );
+                Ok(Self::OpenCl(OpenClRunner {
+                    guard,
+                    slots,
+                    _pro_que: pro_que,
+                }))
+            }
+            DeviceBackend::Cuda(cuda_dev) => Ok(Self::Cuda(CudaRunner::new(
+                cuda_dev, defines, chunks, dimension, ts_min, ts_max,
+            )?)),
+        }
+    }
+
+    fn enqueue(&mut self, slot: usize, data: Vec<u32>) -> Result<PendingEvent> {
+        match self {
+            Self::OpenCl(ocl) => Ok(PendingEvent::OpenCl(ocl.guard.enqueue(
+                &ocl.slots,
+                slot,
+                data,
+            )?)),
+            Self::Cuda(cuda) => {
+                cuda.enqueue(slot, &data)?;
+                Ok(PendingEvent::Cuda(slot))
+            }
+        }
+    }
+
+    fn wait(&mut self, slot: usize, event: PendingEvent) -> Result<[u32; 2]> {
+        match (self, event) {
+            (Self::OpenCl(ocl), PendingEvent::OpenCl(ev)) => {
+                ev.wait_for()?;
+                Ok(*ocl.guard.buffers[slot].result)
+            }
+            (Self::Cuda(cuda), PendingEvent::Cuda(s)) => {
+                debug_assert_eq!(slot, s);
+                cuda.wait(s)
+            }
+            _ => unreachable!("mismatched GPU backend event"),
+        }
+    }
+
+    fn all_reads_completed(&mut self) {
+        if let Self::OpenCl(ocl) = self {
+            ocl.guard.all_reads_completed();
+        }
+    }
+}
+
+fn select_device(devices: &[DeviceInfo], backend: Backend, index: Option<usize>) -> Result<&DeviceInfo> {
+    match index {
+        Some(i) => devices
+            .get(i)
+            .with_context(|| format!("找不到设备 #{i}（后端: {backend}）")),
+        None => match backend {
+            Backend::Cuda => devices.first().context("找不到可用的 CUDA 设备"),
+            Backend::Opencl => {
+                let platform = ocl::core::default_platform()?;
+                devices
+                    .iter()
+                    .find(|d| d.opencl_platform().is_some_and(|p| *p.as_core() == platform))
+                    .or_else(|| devices.first())
+                    .context("找不到可用的 OpenCL 设备")
+            }
+            Backend::Auto => {
+                if let Some(dev) = devices.iter().find(|d| d.is_cuda()) {
+                    return Ok(dev);
+                }
+                if let Ok(platform) = ocl::core::default_platform() {
+                    if let Some(dev) = devices
+                        .iter()
+                        .find(|d| d.opencl_platform().is_some_and(|p| *p.as_core() == platform))
+                    {
+                        return Ok(dev);
+                    }
+                }
+                devices.first().context("找不到可用的计算设备")
+            }
+        },
     }
 }
 
@@ -199,27 +329,11 @@ fn run_with(
 ) -> Result<Stop> {
     ensure!(!job.completed(), "该任务已完成");
     let args = &job.args;
-    let devices = DeviceList::new()?;
-    let device = match args.device {
-        Some(i) => devices
-            .get(i)
-            .with_context(|| format!("找不到 OpenCL 设备 #{i}"))?,
-        None => {
-            let platform = ocl::core::default_platform()?;
-            devices
-                .iter()
-                .find(|d| *d.platform.as_core() == platform)
-                .context("找不到可用的 OpenCL 设备")?
-        }
-    };
-    info!("Using device: {}", device.name);
+    let devices = DeviceList::for_backend(args.backend)?;
+    let device = select_device(&devices, args.backend, args.device)?;
+    info!("Using device: [{}] {}", device.backend_label(), device.name);
     let dimension = args.thread.unwrap_or_else(|| {
-        let size = device
-            .max_work_item_sizes
-            .iter()
-            .take(2)
-            .product::<usize>()
-            .max(1048576);
+        let size = device.default_dimension();
         info!("Auto set thread: {size}");
         size
     });
@@ -289,16 +403,15 @@ fn run_with(
         args.future_timestamp,
     );
 
-    let pro_que = ProQue::builder()
-        .src(include_str!("shader.cl").replace("#define __INJECTS__", &defines))
-        .platform(device.platform)
-        .device(device.device)
-        .dims(dimension)
-        .build()?;
-
-    let slots = (0..SLOTS)
-        .map(|_| DeviceSlot::new(&pro_que, first_hashdata.len(), ts_min, ts_max))
-        .collect::<ocl::Result<Vec<_>>>()?;
+    let mut runner = GpuRunner::new(
+        device,
+        &defines,
+        first_hashdata.len(),
+        chunks,
+        dimension,
+        ts_min,
+        ts_max,
+    )?;
 
     let previous = job.progress.elapsed;
     let start = now();
@@ -321,12 +434,8 @@ fn run_with(
         return Ok(Stop::Paused);
     }
 
-    let mut guard = QueueGuard::new((0..SLOTS).map(|_| HostSlot::default()).collect(), || {
-        pro_que.queue().finish()
-    });
-
     let mut cur = 0usize;
-    let mut current = (first_candidate, guard.enqueue(&slots, cur, first_hashdata)?);
+    let mut current = (first_candidate, runner.enqueue(cur, first_hashdata)?);
     loop {
         let next_slot = 1 - cur;
         // Stop submitting on pause/timeout, but process every batch already queued.
@@ -337,14 +446,13 @@ fn run_with(
             // Key generation can take long enough to cross the deadline.
             stop = requested_stop();
             if stop.is_none() {
-                let event = guard.enqueue(&slots, next_slot, data)?;
+                let event = runner.enqueue(next_slot, data)?;
                 next = Some((candidate, event));
             }
         }
 
         let (candidate, event) = current;
-        event.wait_for()?;
-        let [found_flag, found_ts] = *guard.buffers[cur].result;
+        let [found_flag, found_ts] = runner.wait(cur, event)?;
         let mut hit = None;
         if found_flag != 0 {
             let key = candidate.finalize(found_ts, rand::thread_rng());
@@ -367,7 +475,7 @@ fn run_with(
         if args.oneshot && hit.is_some() {
             // Only a successful oneshot may discard a speculative result.
             if let Some((_, event)) = next.take() {
-                drain_result = event.wait_for();
+                drain_result = runner.wait(next_slot, event).map(|_| ());
             }
             stop = Some(Stop::Completed);
         }
@@ -392,7 +500,7 @@ fn run_with(
             // A later device error must not undo the checkpoint for an already saved key.
             job.save()?;
             drain_result?;
-            guard.all_reads_completed();
+            runner.all_reads_completed();
             return Ok(stop);
         }
         if hit.is_some() || now().duration_since(last_save) >= SAVE_INTERVAL {

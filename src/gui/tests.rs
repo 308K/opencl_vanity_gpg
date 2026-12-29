@@ -88,6 +88,7 @@ fn primary_action_remains_visible_with_advanced_fields_and_an_error() {
     let mut app = App::default();
     let _ = app.update(Message::Devices(Ok(vec![Device {
         id: 0,
+        backend: "OpenCL",
         name: "Test device".into(),
     }])));
     let _ = app.update(Message::Advanced);

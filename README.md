@@ -1,6 +1,6 @@
 # opencl_vanity_gpg
 
-使用 GPU（OpenCL）快速生成带有“靓号”的 PGP 密钥！
+使用 GPU（CUDA / OpenCL）快速生成带有“靓号”的 PGP 密钥！
 
 “靓号”指的是带有连号等特定格式的密钥指纹或 ID（例如以 `77777777` 结尾），具体介绍和生成原理请参见：
 
@@ -29,9 +29,9 @@ GitHub Actions 有自动编译好的二进制文件。
 
 ## 桌面界面
 
-直接启动程序或运行 `opencl_vanity_gpg --gui` 即可打开 iced 界面。开发时可以运行 `cargo run --release`。编译需要 OpenCL 开发库，运行需要可用的 OpenCL 驱动。
+直接启动程序或运行 `opencl_vanity_gpg --gui` 即可打开 iced 界面。开发时可以运行 `cargo run --release`。编译仅需 OpenCL 开发库（无需 CUDA SDK）；运行时自动检测 CUDA（需 NVIDIA 驱动与 CUDA Toolkit 中的 NVRTC）和 OpenCL 设备，并在默认 `auto` 模式下优先使用 CUDA。
 
-1. 填写指纹模式和用户 ID，选择密钥算法、OpenCL 设备和输出目录。默认目录为用户主目录下的 `VanityGPG`。
+1. 填写指纹模式和用户 ID，选择密钥算法、计算设备（CUDA / OpenCL）和输出目录。默认目录为用户主目录下的 `VanityGPG`。
 2. 点击「开始生成」。默认命中一把密钥后停止。取消勾选「生成一把密钥后停止」可持续生成。高级设置可调整线程数、迭代次数、时间范围和本次运行时限。
 3. 点击「暂停并保存」，或直接关闭窗口。程序会停止提交新批次，处理完已提交的批次后保存进度。稍后点击「打开任务」，选择输出目录里的 `vanity-*.json`，核对设置后点击「继续任务」。也可以在暂停时更换设备。
 
@@ -88,13 +88,15 @@ Options:
           * 11XXXX** may output a fingerprint ends with 11222234 or 11AAAABF
           * 11XXYYZZ may output a fingerprint ends with 11223344 or 11AABBCC
   -f, --filter <FILTER>
-          OpenCL expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
+          OpenCL/CUDA C expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
           Ignore the pattern and no estimate is given if this has been set
           > Example:
           * (h[4] & 0xFFFF)     == 0x1234     outputs a fingerprint ends with 1234
           * (h[0] & 0xFFFF0000) == 0xABCD0000 outputs a fingerprint starts with ABCD
   -o, --output <OUTPUT>
           The dir where the vanity keys are saved
+  -b, --backend <BACKEND>
+          Compute backend to use (auto prefers CUDA when available) [default: auto] [possible values: auto, cuda, opencl]
   -d, --device <DEVICE>
           Device ID to use
   -t, --thread <THREAD>
@@ -110,7 +112,7 @@ Options:
       --no-secret-key-logging
           Don't print armored secret key
       --list-device
-          Show available OpenCL devices then exit
+          Show available compute devices (CUDA / OpenCL) then exit
       --future-timestamp
           Generate keys with future timestamps instead of past timestamps
           When true: search from start_timestamp forward in time (start_timestamp + 0 to max_time_range)

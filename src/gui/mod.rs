@@ -8,7 +8,7 @@ mod view;
 use crate::{
     engine::{self, Stop},
     job::{Job, Progress},
-    utils::{CipherSuite, DeviceList},
+    utils::{Backend, CipherSuite, DeviceList},
 };
 use anyhow::{ensure, Result};
 use form::{Field, Form};
@@ -46,12 +46,13 @@ pub fn run() -> iced::Result {
 #[derive(Clone, Debug, PartialEq)]
 struct Device {
     id: usize,
+    backend: &'static str,
     name: String,
 }
 
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{}  {}", self.id, self.name)
+        write!(f, "#{} [{}] {}", self.id, self.backend, self.name)
     }
 }
 
@@ -151,6 +152,7 @@ impl App {
                             .enumerate()
                             .map(|(id, d)| Device {
                                 id,
+                                backend: d.backend_label(),
                                 name: d.name.clone(),
                             })
                             .collect()
@@ -178,13 +180,30 @@ impl App {
         let mut job = Job::load(path)?;
         ensure!(
             job.args.filter.is_none(),
-            "此任务包含自定义 OpenCL 代码，请确认来源后用命令行 --resume 打开"
+            "此任务包含自定义内核代码，请确认来源后用命令行 --resume 打开"
         );
         job.args.no_secret_key_logging = true;
         self.job = Some(job);
         self.run_base = None;
         self.stop = None;
         Ok(())
+    }
+
+    fn resolve_device(&self, backend: Backend, id: Option<usize>) -> Option<&Device> {
+        let idx = id?;
+        match backend {
+            Backend::Auto => self.devices.iter().find(|d| d.id == idx),
+            Backend::Cuda => self
+                .devices
+                .iter()
+                .filter(|d| d.backend == "CUDA")
+                .nth(idx),
+            Backend::Opencl => self
+                .devices
+                .iter()
+                .filter(|d| d.backend == "OpenCL")
+                .nth(idx),
+        }
     }
 
     fn start(&mut self) -> Result<()> {
@@ -246,7 +265,7 @@ impl App {
                 self.device_error = Some(
                     result
                         .err()
-                        .unwrap_or_else(|| "未检测到 OpenCL 设备".into()),
+                        .unwrap_or_else(|| "未检测到可用的 CUDA 或 OpenCL 设备".into()),
                 );
             }
             _ if self.worker.is_some() => {}
@@ -298,6 +317,7 @@ impl App {
             Message::Cipher(cipher) => self.form.cipher = cipher,
             Message::Device(device) => {
                 if let Some(job) = &mut self.job {
+                    job.args.backend = Backend::Auto;
                     job.args.device = Some(device.id);
                 } else {
                     self.form.device = Some(device.id);

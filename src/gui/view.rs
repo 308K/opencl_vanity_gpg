@@ -5,7 +5,10 @@ use super::{
     style::{self, BLUE, BLUE_DARK, BOLD, DIVIDER, INK, NUMBERS, RED, SECONDARY, SURFACE},
     App, Field, Message,
 };
-use crate::{job::Job, utils::CipherSuite};
+use crate::{
+    job::Job,
+    utils::{Backend, CipherSuite},
+};
 use clap::ValueEnum;
 use iced::{
     color, padding,
@@ -132,8 +135,8 @@ pub(super) fn cipher_picker(
 }
 
 impl App {
-    fn device_picker(&self, id: Option<usize>) -> Element<'_, Message> {
-        let selected = self.devices.iter().find(|d| Some(d.id) == id);
+    fn device_picker(&self, backend: Backend, id: Option<usize>) -> Element<'_, Message> {
+        let selected = self.resolve_device(backend, id);
         let hint = if self.device_error.is_some() {
             "无可用设备".to_owned()
         } else if self.devices.is_empty() {
@@ -170,7 +173,7 @@ impl App {
             ]
             .spacing(6),
             field("用户 ID", input(Field::UserId, &f.user_id, "姓名 <邮箱>")),
-            field("OpenCL 设备", self.device_picker(f.device)),
+            field("计算设备", self.device_picker(Backend::Auto, f.device)),
             column![
                 label("输出目录"),
                 row![
@@ -253,15 +256,13 @@ impl App {
             let name = a.device.map_or_else(
                 || "自动".to_owned(),
                 |id| {
-                    self.devices
-                        .iter()
-                        .find(|d| d.id == id)
+                    self.resolve_device(a.backend, Some(id))
                         .map_or_else(|| format!("#{id}"), ToString::to_string)
                 },
             );
-            detail("OpenCL 设备", name)
+            detail("计算设备", name)
         } else {
-            field("OpenCL 设备", self.device_picker(a.device))
+            field("计算设备", self.device_picker(a.backend, a.device))
                 .width(Fill)
                 .into()
         };

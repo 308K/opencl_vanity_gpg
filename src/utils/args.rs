@@ -20,7 +20,7 @@ pub struct Cli {
     #[arg(long, exclusive = true)]
     pub resume: Option<PathBuf>,
 
-    /// Show available OpenCL devices then exit
+    /// Show available compute devices (CUDA / OpenCL) then exit
     #[arg(long)]
     pub list_device: bool,
 
@@ -53,7 +53,7 @@ pub struct Args {
     #[arg(short, long, verbatim_doc_comment)]
     pub pattern: Option<String>,
 
-    /// OpenCL expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
+    /// OpenCL/CUDA C expression using the fingerprint (uint h[5]) and its timestamp (uint ts)
     /// Ignore the pattern and no estimate is given if this has been set
     /// > Example:
     /// * (h[4] & 0xFFFF)     == 0x1234     outputs a fingerprint ends with 1234
@@ -64,6 +64,11 @@ pub struct Args {
     /// The dir where the vanity keys are saved
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+
+    /// Compute backend to use (auto prefers CUDA when available)
+    #[arg(short, long, default_value_t, value_enum)]
+    #[serde(default)]
+    pub backend: Backend,
 
     /// Device ID to use
     #[arg(short, long)]
@@ -111,6 +116,23 @@ pub struct Args {
     /// future_timestamp = false: search from (start_timestamp - max_time_range) to start_timestamp
     #[arg(long, verbatim_doc_comment)]
     pub max_time_range: Option<u32>,
+}
+
+/// Compute Backend
+#[derive(ValueEnum, Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[clap(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    #[default]
+    Auto,
+    Cuda,
+    Opencl,
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.to_possible_value().unwrap().get_name())
+    }
 }
 
 /// Cipher Suites

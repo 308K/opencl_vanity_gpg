@@ -1,3 +1,4 @@
+mod cuda;
 mod engine;
 mod gui;
 mod job;
@@ -21,7 +22,7 @@ fn main() -> Result<()> {
 
     let bars = init_logger();
     if cli.list_device {
-        for (i, device) in DeviceList::new()?.iter().enumerate() {
+        for (i, device) in DeviceList::for_backend(cli.args.backend)?.iter().enumerate() {
             println!("Device #{i} - {device:?}");
         }
         return Ok(());

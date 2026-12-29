@@ -1,6 +1,6 @@
 use crate::{
     job::Job,
-    utils::{Args, CipherSuite},
+    utils::{Args, Backend, CipherSuite},
 };
 use anyhow::{ensure, Result};
 use std::{path::PathBuf, str::FromStr};
@@ -88,6 +88,7 @@ impl Form {
             output: Some(PathBuf::from(self.output.trim())),
             pattern: Some(self.pattern.trim().to_owned()),
             filter: None,
+            backend: Backend::Auto,
             device: self.device,
             thread: number(&self.threads, "线程数")?,
             iteration: number(&self.iterations, "迭代次数")?.unwrap_or(512),
